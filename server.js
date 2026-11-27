@@ -58,19 +58,50 @@ function leastLoaded(role) {
   const c = db.users.filter((u) => u.role === role).map((u) => [u, db.queries.filter((q) => q.toId === u.id && open(q)).length]).sort((a, b) => a[1] - b[1]);
   return c.length ? c[0][0] : null;
 }
+// ================= email (sent over HTTPS, so it also works on Render's free plan) =================
+const APP_URL = (process.env.APP_URL || 'https://maatram-support-desk-new-1.onrender.com').replace(/\/$/, '');
+const ESC_HOURS = +process.env.ESCALATE_AFTER_HOURS || 48, ESC_MS = ESC_HOURS * H; // how long a handler has before the query escalates
+const MAIL = { provider: process.env.BREVO_API_KEY ? 'brevo' : process.env.RESEND_API_KEY ? 'resend' : '', from: process.env.MAIL_FROM || '', fromName: process.env.MAIL_FROM_NAME || 'Maatram Support Desk' };
+const eh = (t) => String(t == null ? '' : t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const isDemoMail = (e) => /@maatram\.org$/i.test(e || '') && process.env.MAIL_TO_MAATRAM_DOMAIN !== '1'; // the sample accounts have fake addresses
+async function sendMail(to, subject, html) {
+  if (!to || isDemoMail(to)) return;
+  const log = (status, error) => { db.mailLog = db.mailLog || []; db.mailLog.unshift({ at: Date.now(), to, subject: String(subject).slice(0, 120), status, error: error ? String(error).slice(0, 220) : '' }); db.mailLog.length = Math.min(db.mailLog.length, 40); try { save(); } catch (e) {} };
+  if (!MAIL.provider || !MAIL.from) { console.log(`[EMAIL not set up] to ${to}: ${subject}`); return log('not set up', 'Add BREVO_API_KEY and MAIL_FROM'); }
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 15000);
+  try {
+    const r = MAIL.provider === 'brevo'
+      ? await fetch('https://api.brevo.com/v3/smtp/email', { method: 'POST', signal: ctl.signal, headers: { 'api-key': process.env.BREVO_API_KEY, 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ sender: { name: MAIL.fromName, email: MAIL.from }, to: [{ email: to }], subject, htmlContent: html }) })
+      : await fetch('https://api.resend.com/emails', { method: 'POST', signal: ctl.signal, headers: { Authorization: 'Bearer ' + process.env.RESEND_API_KEY, 'content-type': 'application/json' }, body: JSON.stringify({ from: `${MAIL.fromName} <${MAIL.from}>`, to: [to], subject, html }) });
+    if (!r.ok) throw new Error(`${MAIL.provider} replied ${r.status}: ${(await r.text()).slice(0, 160)}`);
+    log('sent');
+  } catch (e) { console.log('[EMAIL failed]', e.message); log('failed', e.name === 'AbortError' ? 'Timed out' : e.message); } finally { clearTimeout(timer); }
+}
+function mailHtml(title, lines, q) {
+  const card = q ? `<table style="width:100%;border-collapse:collapse;margin:12px 0;font-size:14px">${[['Query', '#' + q.id], ['From', q.raiserName + ' (' + ROLES[q.raiserRole] + ')'], ['College', ((U(q.raiserId) || {}).profile || {}).college || '-'], ['Category', q.category + (q.categoryOther ? ': ' + q.categoryOther : '')], ['Priority', q.priority], ['Status', q.status], ['Question', String(q.description).slice(0, 300)]]
+    .map(([a, b]) => `<tr><td style="padding:6px 8px;border:1px solid #eee;background:#fafafa;width:90px"><b>${eh(a)}</b></td><td style="padding:6px 8px;border:1px solid #eee">${eh(b)}</td></tr>`).join('')}</table>` : '';
+  return `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;border:1px solid #eee;border-radius:12px;overflow:hidden"><div style="background:#000;padding:16px 20px;color:#FFB800;font-weight:bold;font-size:18px">Maatram Support Desk</div>
+  <div style="padding:20px;color:#222;font-size:15px;line-height:1.5"><h2 style="margin:0 0 10px;font-size:20px">${eh(title)}</h2>${lines.map((l) => `<p style="margin:0 0 10px">${eh(l)}</p>`).join('')}${card}
+  <p style="margin:18px 0"><a href="${APP_URL}/${q ? '#q' + q.id : ''}" style="background:#FFB800;color:#000;padding:10px 18px;border-radius:999px;text-decoration:none;font-weight:bold">${q ? 'Open the query' : 'Open the website'}</a></p><p style="color:#888;font-size:12px">Sign in to the Maatram Support Desk to reply. You are receiving this because of your role on the platform.</p></div></div>`;
+}
+const emailUser = (id, subject, title, lines, q) => { const u = U(id); if (u) sendMail(u.email, subject, mailHtml(title, lines, q)); };
 function notify(to, channel, text, qid, type = 'Update', link) { db.notifications.unshift({ id: db.seq++, to, channel, text, qid, type, link, at: Date.now() }); console.log(`[${channel} -> ${name(to)}] ${text}`); }
 function mk(raiser, b, to, t = Date.now()) {
   const target = U(to), q = { id: db.seq++, raiserId: raiser.id, raiserName: raiser.name, raiserRole: raiser.role, category: b.category, categoryOther: b.categoryOther || '', priority: b.priority || 'Medium', description: b.description,
     deadline: b.deadline || '', contactVia: b.contactVia || '', importantInfo: b.importantInfo || '', attachments: b.attachments || [], status: 'New', toId: to, route: [entry(target)], createdAt: t, updatedAt: t, due: t + (SLA[b.priority] || SLA.Medium), reminded: 0, escLevel: 0,
     history: [{ at: t, by: raiser.id, action: `Query raised and sent to ${target.name} (${ROLES[target.role]})`, note: '' }] };
-  db.queries.push(q); notify(to, 'Email', `New query #${q.id} from ${raiser.name}: ${q.description.slice(0, 60)}`, q.id, 'Assignment'); return q;
+  db.queries.push(q); notify(to, 'Email', `New query #${q.id} from ${raiser.name}: ${q.description.slice(0, 60)}`, q.id, 'Assignment');
+  emailUser(to, `New query #${q.id} from ${raiser.name}`, 'You have a new query', [`${raiser.name} (${ROLES[raiser.role]}) has sent you a query.`, 'Please sign in to review and respond.'], q);
+  emailUser(raiser.id, `Your query #${q.id} was sent to ${target.name}`, 'Your query was sent', [`Your query was sent to ${target.name} (${ROLES[target.role]}).`], q); return q;
 }
 function forward(q, to, by, note, t = Date.now(), auto = false) {
-  const from = U(q.toId) || { name: '—' }, target = U(to);
+  const from = U(q.toId) || { name: '—', role: '' }, target = U(to);
   q.toId = to; q.route.push(entry(target)); q.status = 'New'; q.updatedAt = t;
   q.history.push({ at: t, by, action: `${auto ? 'Auto-escalated' : 'Forwarded'}: ${from.name} → ${target.name} (${ROLES[target.role]})`, note });
   notify(to, 'Email', `Query #${q.id} from ${q.raiserName} was ${auto ? 'escalated' : 'forwarded'} to you.`, q.id, 'Forwarded');
-  if (U(q.raiserId)) notify(q.raiserId, 'In-app', `Your query #${q.id} was forwarded to ${target.name} (${ROLES[target.role]}) who can help further.`, q.id, 'Update');
+  emailUser(to, `${auto ? 'Escalated' : 'Forwarded'}: query #${q.id} from ${q.raiserName}`, auto ? 'A query was escalated to you' : 'A query was forwarded to you', [`${from.name} ${auto ? 'did not respond in time, so this query was escalated to you.' : 'forwarded this query to you.'}`, note || 'Please sign in to review and respond.'], q);
+  if (U(q.raiserId)) { notify(q.raiserId, 'In-app', `Your query #${q.id} was forwarded to ${target.name} (${ROLES[target.role]}) who can help further.`, q.id, 'Update'); emailUser(q.raiserId, `Your query #${q.id} was forwarded`, 'Your query was forwarded', [`Your query was forwarded to ${target.name} (${ROLES[target.role]}).`], q); }
+  if (auto && U(from.id)) emailUser(from.id, `Query #${q.id} was escalated`, 'A query moved to the next person', [`Your query assignment was escalated to ${target.name} (${ROLES[target.role]}).`], q);
 }
 function seed() {
   const now = Date.now(), pw = (r) => hash(r + '123'); let id = 1;
@@ -97,7 +128,7 @@ function seed() {
   mk(rahul, { category: 'Admission', priority: 'Urgent', description: 'Admission documents fail to upload on the portal.', importantInfo: 'The portal closes tomorrow.' }, 4, t(6));
   mk(vik, { category: 'Events', priority: 'Medium', description: 'I would like to conduct a session on interview preparation for juniors.' }, 2, t(3));
   save();
-}
+  }
 if (fs.existsSync(DB)) db = JSON.parse(fs.readFileSync(DB)); else seed();
 // clean up data saved by the older version of the app (old roles, queries without a route) so pages do not crash
 (function migrate() {
@@ -162,7 +193,7 @@ app.get('/api/meta', auth(), (req, res) => res.json({ CATS, STATUSES, ROLES, REC
   mentors: db.users.filter((u) => u.role === 'alumni' && (u.profile || {}).mentor && u.id !== req.user.id).map((u) => ({ id: u.id, name: u.name, expertise: (u.profile || {}).expertise || '', company: (u.profile || {}).company || (u.profile || {}).jobStatus || '' })),
   instructs: (db.classes || []).some((c) => c.instructorId === req.user.id),
   handlers: db.users.filter((u) => u.role !== 'student').map((u) => ({ id: u.id, name: u.name, role: u.role, org: (u.profile || {}).company || (u.profile || {}).college || '' })),
-  }));
+    }));
 app.put('/api/profile', auth(), (req, res) => {
   const u = req.user, p = {};
   PROFILE[u.role].forEach((f) => {
@@ -227,7 +258,7 @@ function options(q, me) { // who this query can be forwarded to
 function suggest(q, me) {
   if ((CAP[me.role] || []).includes(q.category)) return null;
   const t = (me.role !== 'zone' && CAP.zone.includes(q.category) && zoneFor(((U(q.raiserId) || {}).profile || {}).college)) || leastLoaded('admin');
-  return t && t.id !== me.id ? { id: t.id, name: t.name, role: t.role } : null;
+    return t && t.id !== me.id ? { id: t.id, name: t.name, role: t.role } : null;
 }
 app.get('/api/queries/:id', auth(), (req, res) => {
   const q = db.queries.find((x) => x.id == req.params.id); if (!q || !canSee(req.user, q)) return res.status(404).json({ error: 'Query not found' });
@@ -249,7 +280,7 @@ app.patch('/api/queries/:id', auth(), (req, res) => {
     forward(q, target.id, me.id, note.trim(), t);
   } else if (action === 'reply' && mineRaised && text) {
     q.history.push({ at: t, by: me.id, action: 'Reply from ' + (me.role === 'alumni' ? 'alumni' : 'student'), note: text }); q.updatedAt = t; if (q.status === 'Waiting for student') q.status = 'In progress';
-    if (open(q) && U(q.toId)) notify(q.toId, 'In-app', `${me.name} replied on query #${q.id}.`, q.id, 'Update');
+    if (open(q) && U(q.toId)) { notify(q.toId, 'In-app', `${me.name} replied on query #${q.id}.`, q.id, 'Update'); emailUser(q.toId, `${me.name} replied on query #${q.id}`, 'The student replied', [`${me.name} replied: ${text}`], q); }
   } else if (action === 'close' && mineRaised) { q.status = 'Closed'; q.updatedAt = t; q.history.push({ at: t, by: me.id, action: 'Confirmed solved and closed', note: text || '' }); }
   else if (action === 'reopen' && mineRaised && (text || '').trim()) {
     if (!U(q.toId)) { const a = leastLoaded('admin'); q.toId = a.id; q.route.push(entry(a)); }
@@ -292,7 +323,7 @@ app.delete('/api/users/:id', auth('admin'), (req, res) => {
   const fallback = leastLoaded('admin') && db.users.filter((x) => x.role === 'admin' && x.id !== id)[0];
   db.queries.filter((q) => q.toId === id && open(q)).forEach((q) => forward(q, fallback.id, req.user.id, u.name + ' was removed from the team', Date.now()));
   db.classes = db.classes || []; db.classes.forEach((c) => { if (c.instructorId === id) c.instructorId = req.user.id; c.studentIds = c.studentIds.filter((x) => x !== id); });
-  db.users = db.users.filter((x) => x.id !== id); Object.keys(sessions).forEach((t) => sessions[t].id === id && delete sessions[t]); save(); res.json({ ok: true });
+    db.users = db.users.filter((x) => x.id !== id); Object.keys(sessions).forEach((t) => sessions[t].id === id && delete sessions[t]); save(); res.json({ ok: true });
 });
 app.get('/api/notifications', auth(), (req, res) => res.json(db.notifications.filter((n) => n.to === req.user.id).slice(0, 100)));
 
@@ -301,18 +332,24 @@ function runReminders() {
   const now = Date.now(); let n = 0, changed = false;
   db.queries.filter(open).forEach((q) => {
     const h = U(q.toId); if (!h) return;
-    if (now - q.updatedAt > 24 * H && now - q.reminded > 24 * H && q.status !== 'Waiting for student') { q.reminded = now; notify(h.id, 'Email', `Reminder: query #${q.id} from ${q.raiserName} has had no update for 24 hours.`, q.id, 'Reminder'); n++; changed = true; }
-    if (q.status === 'Waiting for student' && now - q.updatedAt > 48 * H && now - q.reminded > 48 * H && U(q.raiserId)) { q.reminded = now; notify(q.raiserId, 'In-app', `Reminder: ${h.name} is waiting for your reply on query #${q.id}.`, q.id, 'Reminder'); n++; changed = true; }
+    if (now - q.updatedAt > 24 * H && now - q.reminded > 24 * H && q.status !== 'Waiting for student') { q.reminded = now; notify(h.id, 'Email', `Reminder: query #${q.id} from ${q.raiserName} has had no update for 24 hours.`, q.id, 'Reminder'); emailUser(h.id, `Reminder: query #${q.id} needs an update`, 'A query is waiting for you', [`Query #${q.id} from ${q.raiserName} has had no update for 24 hours. Please sign in to review it.`], q); n++; changed = true; }
+    if (q.status === 'Waiting for student' && now - q.updatedAt > 48 * H && now - q.reminded > 48 * H && U(q.raiserId)) { q.reminded = now; notify(q.raiserId, 'In-app', `Reminder: ${h.name} is waiting for your reply on query #${q.id}.`, q.id, 'Reminder'); emailUser(q.raiserId, `Reminder: please reply on query #${q.id}`, `${h.name} is waiting for your reply`, ['Please sign in and reply so your query can move forward.'], q); n++; changed = true; }
     if (q.escLevel < 2 && q.status !== 'Waiting for student' && now > q.due + (q.escLevel + 1) * 24 * H) {
       q.escLevel++; changed = true; const rp = (U(q.raiserId) || {}).profile || {};
       const sup = h.role === 'anchor' ? zoneFor(rp.college) || leastLoaded('admin') : h.role === 'admin' ? null : leastLoaded('admin');
-      db.users.filter((u) => u.role === 'admin' && u.id !== (sup || {}).id).forEach((a) => { notify(a.id, 'WhatsApp', `Escalation: query #${q.id} from ${q.raiserName} is overdue with ${h.name} (${ROLES[h.role]}).`, q.id, 'Escalation'); n++; });
+      db.users.filter((u) => u.role === 'admin' && u.id !== (sup || {}).id).forEach((a) => { notify(a.id, 'WhatsApp', `Escalation: query #${q.id} from ${q.raiserName} is overdue with ${h.name} (${ROLES[h.role]}).`, q.id, 'Escalation'); emailUser(a.id, `Escalation: query #${q.id} is overdue`, 'A query is overdue', [`Query #${q.id} from ${q.raiserName} is overdue with ${h.name} (${ROLES[h.role]}).`], q); n++; });
       if (sup && sup.id !== h.id) { forward(q, sup.id, 0, 'Overdue — escalated automatically', now, true); n++; }
     }
   });
   if (changed) save(); return n;
 }
 setInterval(runReminders, 60e3);
+app.get('/api/mail/status', auth('admin'), (req, res) => res.json({ configured: !!(MAIL.provider && MAIL.from), provider: MAIL.provider, from: MAIL.from, recent: (db.mailLog || []).slice(0, 8) }));
+app.post('/api/mail/test', auth('admin'), (req, res) => {
+  const to = String(req.body.to || '').trim(); if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return res.status(400).json({ error: 'Enter a valid email address' });
+  if (!MAIL.provider || !MAIL.from) return res.status(400).json({ error: 'Email is not set up yet. Add BREVO_API_KEY and MAIL_FROM in your host settings.' });
+  sendMail(to, 'Test email from Maatram Support Desk', mailHtml('Email is working', ['This is a test message from the Maatram Support Desk. Query alerts and reminders will arrive like this.'], null)).then(() => res.json({ last: (db.mailLog || [])[0] || null }));
+});
 app.post('/api/reminders/run', auth('admin'), (req, res) => res.json({ sent: runReminders() }));
 (function linkNames() {
   let ch = 0;
